@@ -23,8 +23,8 @@ model stays resident in VRAM and the microphone stays open — see
 - A microphone Windows recognises as the default input device.
 
 NOTE: this program is not finished and will eventually be able to run on the NPU AI Boost chip most laptops have nowadays.
-The CUDA runtime comes from pip (`nvidia-cublas-cu12`, `nvidia-cudnn-cu12`), not
 
+The CUDA runtime comes from pip (`nvidia-cublas-cu12`, `nvidia-cudnn-cu12`), not
 from the driver — it's in `requirements.txt`. You don't need a system CUDA
 toolkit install.
 
