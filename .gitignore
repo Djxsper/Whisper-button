@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Editors
+.vscode/
+.idea/
+
+# Local scratch
+_blocksize_probe.py
+CLAUDE.md
+*.log
+*.wav

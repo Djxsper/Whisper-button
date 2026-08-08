@@ -7,6 +7,25 @@ Tap **F10** to change language mode: `AUTO → EN → NL → AUTO`.
 In `AUTO` the language is detected per utterance, restricted to English and
 Dutch so it can't drift off into German or Afrikaans.
 
+Typical round trip on a short sentence is well under a second, because the
+model stays resident in VRAM and the microphone stays open — see
+[Why `large-v3-turbo`](#why-large-v3-turbo) and
+[Why the mic stays open](#why-the-mic-stays-open).
+
+## Requirements
+
+- **Windows.** The hotkey uses a low-level Windows keyboard hook and the paste
+  path talks to the Win32 clipboard directly. It will not run on Linux or macOS.
+- **An NVIDIA GPU**, ~2.5 GB of free VRAM for the default model. Nothing here is
+  CPU-optimised; `DEVICE = "cuda"` is not really optional in practice.
+- **Python 3.9+** (3.8 is the floor for `os.add_dll_directory`, which the CUDA
+  DLL discovery depends on).
+- A microphone Windows recognises as the default input device.
+
+The CUDA runtime comes from pip (`nvidia-cublas-cu12`, `nvidia-cudnn-cu12`), not
+from the driver — it's in `requirements.txt`. You don't need a system CUDA
+toolkit install.
+
 ---
 
 ## Setup
@@ -287,4 +306,36 @@ or `"default"` unless that upstream bug has been fixed.
 
 Then quit any running instance from the tray. To reclaim disk space, delete
 the model cache under `%USERPROFILE%\.cache\huggingface`.
-# Whisper-button
+
+---
+
+## Layout
+
+Four files, no package structure:
+
+| File | |
+|---|---|
+| `dictate.py` | the whole app — hotkeys, recorder, transcriber, clipboard, watchdog |
+| `tray.py` | the tray icon, kept separate so the app still runs if pystray is missing |
+| `install_startup.ps1` | registers/removes the logon task |
+| `requirements.txt` | |
+
+If you're reading the source, the part worth knowing first is that the keyboard
+hook is installed with `suppress=True`, which means its callback gates *every*
+keystroke on the machine. So that callback only flips a flag and pushes to a
+queue — audio assembly, resampling and transcription all happen on a worker
+thread. Nearly all of the non-obvious code in `dictate.py` exists to keep it
+that way.
+
+---
+
+## Credits
+
+Built with [faster-whisper](https://github.com/SYSTRAN/faster-whisper) on top of
+OpenAI's Whisper models, plus `sounddevice`, `keyboard` and `pystray`.
+
+Written with a lot of help from Claude Opus 5 (Claude Code, on a Claude Pro
+subscription) — the tuning values, the benchmarks and the failure modes
+documented above are from testing on real hardware, not generated guesses.
+
+Licensed under the [MIT License](LICENSE).

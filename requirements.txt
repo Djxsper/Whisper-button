@@ -1,0 +1,14 @@
+faster-whisper
+sounddevice
+numpy
+keyboard
+
+# CUDA 12 runtime libraries that CTranslate2 links against. Without these you
+# get "Library cublas64_12.dll is not found" at the first transcription --
+# the NVIDIA driver alone does not supply them.
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
+
+# Tray icon (optional -- dictate.py runs headless if these are absent).
+pystray
+Pillow
