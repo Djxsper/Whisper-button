@@ -2,11 +2,20 @@
 F11 push-to-talk local dictation, English + Dutch.
 
 Hold F11, speak, release -> the transcribed text is inserted wherever your
-cursor is focused. Runs fully offline on the GPU using faster-whisper.
+cursor is focused. Runs fully offline.
 
 F10 cycles the language mode: AUTO -> EN -> NL -> AUTO.
 In AUTO the language is detected per utterance, restricted to English and
 Dutch so it can never wander off into German or Afrikaans.
+
+Two inference backends, selected by BACKEND below (or --backend):
+  * "cuda"     - faster-whisper / CTranslate2 on the NVIDIA GPU. The default,
+                 and the fastest, but it holds ~2.2GB of VRAM for as long as
+                 the app runs.
+  * "openvino" - OpenVINO GenAI on Intel silicon: the AI Boost NPU, the
+                 integrated Arc GPU, or the CPU. Slower per utterance, but it
+                 allocates nothing on the NVIDIA card, which is the point if
+                 you want that VRAM back for a game or another model.
 
 Threading model (important -- read before editing):
   * The `keyboard` low-level hook thread runs on_hotkey. With suppress=True
@@ -84,7 +93,13 @@ from collections import deque  # noqa: E402
 import numpy as np  # noqa: E402
 import sounddevice as sd  # noqa: E402
 import keyboard  # noqa: E402
-from faster_whisper import WhisperModel  # noqa: E402
+
+# faster_whisper and openvino_genai are deliberately NOT imported here. Each
+# is imported inside the backend that needs it, so that (a) the ordering rule
+# above holds by construction rather than by convention, and (b) running the
+# OpenVINO backend does not require faster-whisper to be installed, or vice
+# versa. Both are heavy: importing the one you are not using costs seconds of
+# startup for nothing.
 
 
 # ---------------------------------------------------------------------------
@@ -97,6 +112,24 @@ LANG_HOTKEY = "f10"       # tap to cycle AUTO -> EN -> NL
 # dictation in a browser or VS Code also toggles fullscreen.
 SUPPRESS_HOTKEY = True
 
+# Which inference engine to use. Also settable without editing this file, via
+# the WHISPER_DICTATE_BACKEND environment variable or --backend on the command
+# line, so the scheduled task can be pointed at either one.
+#   "openvino" - Intel integrated GPU / NPU / CPU. Costs no dGPU VRAM at all.
+#   "cuda"     - faster-whisper on the NVIDIA GPU. Marginally faster per
+#                utterance; costs ~2.2GB of VRAM for as long as the app runs.
+# "npu", "igpu" and "cpu" are accepted as shorthand for openvino on that
+# device, because that is how people actually think about the choice.
+#
+# Default is openvino-on-the-iGPU: it measured 0.35-0.43s on a short clip
+# against CUDA's 0.31s -- a difference you cannot feel while reading the
+# result -- and hands back 2.2GB of VRAM permanently. Switch to "cuda" if you
+# want the last tenth of a second, or better Dutch (BEAM_SIZE only applies
+# there; see the note on greedy decoding in OpenVINOBackend).
+BACKEND = "openvino"
+
+# -- faster-whisper (BACKEND = "cuda") --------------------------------------
+
 # "large-v3-turbo" is the sweet spot on an 8GB card: ~2.2GB resident, sub-second
 # on short clips, and measurably as good as large-v3 on Dutch. large-v3 costs
 # ~4GB resident and ~2.5x the latency for no accuracy gain worth having.
@@ -108,6 +141,34 @@ DEVICE = "cuda"
 # CTranslate2 has a known crash (CUBLAS_STATUS_NOT_SUPPORTED) on Blackwell
 # GPUs -- including the RTX PRO 1000 Blackwell -- with int8 quantization.
 COMPUTE_TYPE = "float16"
+
+# -- OpenVINO (BACKEND = "openvino") ----------------------------------------
+
+# Which Intel device to compile for. Measured on this machine (Core Ultra 7
+# 255H) with the int8 turbo model, steady state, 5.3s clip / 24.9s clip:
+#   "GPU" - Intel Arc iGPU.  0.4s / 1.0s.  First compile ~13s, 1.5GB RAM, 841MB cache.
+#   "NPU" - Intel AI Boost.  1.8s / 2.6s.  First compile ~360s, 3.9GB RAM, 2193MB cache.
+#   "CPU" - works anywhere, no accelerator needed.
+# The iGPU wins on every axis measured here -- ~4x the speed, a compile in
+# seconds rather than six minutes, and far less RAM and disk -- so it is the
+# default. The NPU's remaining argument is that it leaves the iGPU free for
+# display work, and lower power draw (not measured). Neither one allocates
+# anything on the NVIDIA card, which is the reason this backend exists.
+OPENVINO_DEVICE = "GPU"
+
+# A Hugging Face repo id, or a path to a local OpenVINO IR directory. int8 is
+# 818MB on disk against 1.6GB for fp16 and transcribed identically in testing;
+# the NPU only advertises INT8 and FP16 anyway.
+OPENVINO_MODEL = "OpenVINO/whisper-large-v3-turbo-int8-ov"
+
+# (OPENVINO_CACHE_DIR is defined further down, next to LOG_DIR, which it
+# lives inside.)
+
+# OpenVINO's Whisper pipeline computes a 400-point FFT and asserts the input
+# is longer than half a window, so anything shorter raises instead of
+# returning "". MIN_RECORD_SECONDS makes that unreachable in normal use, but
+# the backend guards it anyway rather than turning a stray tap into a crash.
+OPENVINO_MIN_SAMPLES = 400
 
 # Languages AUTO mode is allowed to choose between. Detection is argmax over
 # just these, so a mumbled "ja" can't come back as Afrikaans.
@@ -168,9 +229,35 @@ LOG_DIR = os.path.join(
 )
 LOG_PATH = os.path.join(LOG_DIR, "dictate.log")
 
+# Compiled-blob cache for BACKEND = "openvino". Not a nice-to-have on the NPU:
+# the first compile of the turbo model measured 358s against 8.2s on every run
+# afterwards. Delete this directory and you pay the six minutes again, at
+# logon, with no window to explain why. Budget the disk too -- measured 2193MB
+# of blobs for the NPU and 841MB for the iGPU, and each device needs its own.
+OPENVINO_CACHE_DIR = os.path.join(LOG_DIR, "ov-cache")
+
 # ---------------------------------------------------------------------------
 
 log = logging.getLogger("dictate")
+
+
+def _apply_env_overrides():
+    """Let the environment override the backend choice.
+
+    The app normally runs from a scheduled task, where editing this file is
+    the only other way to change anything. These four are the settings someone
+    actually wants to flip without touching source -- everything else stays a
+    constant.
+    """
+    global BACKEND, OPENVINO_DEVICE, OPENVINO_MODEL, OPENVINO_CACHE_DIR
+    BACKEND = os.environ.get("WHISPER_DICTATE_BACKEND", BACKEND)
+    OPENVINO_DEVICE = os.environ.get("WHISPER_DICTATE_OV_DEVICE", OPENVINO_DEVICE)
+    OPENVINO_MODEL = os.environ.get("WHISPER_DICTATE_OV_MODEL", OPENVINO_MODEL)
+    OPENVINO_CACHE_DIR = os.environ.get("WHISPER_DICTATE_OV_CACHE",
+                                        OPENVINO_CACHE_DIR)
+
+
+_apply_env_overrides()
 
 
 def _setup_logging():
@@ -652,38 +739,263 @@ class LanguageMode:
 
 
 # ---------------------------------------------------------------------------
+# Inference backends
+# ---------------------------------------------------------------------------
+# The seam between the app and whichever engine is doing the work. It is one
+# method wide on purpose:
+#
+#     transcribe(audio, language, fallback) -> (text, language_used, confidence)
+#
+# with language=None meaning "detect it yourself, and only ever come back with
+# something in LANGUAGES". Detection is folded into transcription rather than
+# exposed as its own call because the OpenVINO pipeline reports the language
+# it detected on the result it already produces -- asking separately would
+# cost a second full decode, which on the NPU is another 1.7 seconds.
+#
+# Backends are touched only from the model-load thread and the worker thread.
+# Nothing here may be called from the keyboard hook thread.
+
+
+class FasterWhisperBackend:
+    """CTranslate2 on the NVIDIA GPU. The original path, and the default."""
+
+    name = "cuda"
+
+    def __init__(self, model_size=None, device=None, compute_type=None):
+        self.model_size = model_size or MODEL_SIZE
+        self.device = device or DEVICE
+        self.compute_type = compute_type or COMPUTE_TYPE
+        self._model = None
+
+    def describe(self):
+        return (f"faster-whisper '{self.model_size}' on {self.device} "
+                f"({self.compute_type})")
+
+    def load(self, progress=None):
+        # Imported here, not at module scope, so it cannot possibly run before
+        # _register_cuda_dlls(). Without those directories on the search path
+        # the failure is "cublas64_12.dll is not found" at the first
+        # transcription, long after startup looked healthy.
+        from faster_whisper import WhisperModel
+
+        self._model = WhisperModel(self.model_size, device=self.device,
+                                   compute_type=self.compute_type)
+
+    def warmup(self):
+        # Also where a missing cuBLAS surfaces: at startup, rather than
+        # halfway through the user's first sentence.
+        list(self._model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32),
+                                    language=LANGUAGES[0])[0])
+
+    def _detect(self, audio, fallback):
+        try:
+            _, _, all_probs = self._model.detect_language(audio=audio)
+            probs = {k: v for k, v in dict(all_probs).items() if k in LANGUAGES}
+            if probs:
+                return max(probs.items(), key=lambda kv: kv[1])
+        except Exception:
+            log.exception("language detection failed")
+        return fallback, 0.0
+
+    def transcribe(self, audio, language, fallback):
+        prob = 1.0
+        if language is None:
+            language, prob = self._detect(audio, fallback)
+        segments, _ = self._model.transcribe(
+            audio, language=language, beam_size=BEAM_SIZE, vad_filter=True
+        )
+        return "".join(seg.text for seg in segments).strip(), language, prob
+
+
+class OpenVINOBackend:
+    """OpenVINO GenAI on Intel silicon - the AI Boost NPU, the integrated Arc
+    GPU, or the CPU.
+
+    The reason to pick this over CUDA is memory, not speed: nothing here
+    allocates on the NVIDIA card, so the ~2.2GB the CUDA path holds resident
+    stays free. You pay for it in latency and in system RAM (measured ~3.9GB
+    working set on NPU, ~1.5GB on the iGPU).
+
+    Two behavioural differences from the CUDA path, both forced by the
+    runtime rather than chosen:
+      * Greedy decoding only. num_beams > 1 raises on both accelerators
+        ("Cannot set a new bigger shape to this tensor" on NPU, "Not
+        Implemented" on the iGPU), so BEAM_SIZE does not apply here.
+      * No VAD pre-filter. The silence gate in Transcriber.run is what stands
+        between near-silence and a hallucinated paste, and it matters at
+        least as much here -- two seconds of digital silence transcribed to
+        "you" on both devices in testing.
+    """
+
+    name = "openvino"
+
+    def __init__(self, model=None, device=None, cache_dir=None):
+        self.model_id = model or OPENVINO_MODEL
+        self.device = device or OPENVINO_DEVICE
+        self.cache_dir = cache_dir or OPENVINO_CACHE_DIR
+        self._pipe = None
+
+    def describe(self):
+        return f"openvino '{self.model_id}' on {self.device}"
+
+    @staticmethod
+    def available_devices():
+        import openvino
+
+        return list(openvino.Core().available_devices)
+
+    def resolve_model(self):
+        """A local IR directory as given, otherwise fetch it from the Hub."""
+        if os.path.isdir(self.model_id):
+            return self.model_id
+
+        # huggingface_hub's cache links snapshots to blobs with symlinks, and
+        # Windows refuses those without Developer Mode or elevation. The
+        # download then dies with WinError 1314 ("a required privilege is not
+        # held by the client") after having fetched everything. setdefault, so
+        # an explicit environment setting still wins.
+        os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS", "1")
+        from huggingface_hub import snapshot_download
+
+        return snapshot_download(self.model_id)
+
+    def load(self, progress=None):
+        import openvino_genai as ov_genai
+
+        report = progress or (lambda msg: None)
+
+        devices = self.available_devices()
+        if self.device.split(".")[0] not in {d.split(".")[0] for d in devices}:
+            raise RuntimeError(
+                f"OpenVINO device {self.device!r} not available; this machine "
+                f"offers {devices}"
+            )
+
+        report(f"fetching model for {self.device}")
+        path = self.resolve_model()
+
+        try:
+            os.makedirs(self.cache_dir, exist_ok=True)
+            warm = bool(os.listdir(self.cache_dir))
+        except OSError:
+            # A cache we cannot write is survivable, just slow every time.
+            log.warning("openvino cache dir %s unusable; compiling each start",
+                        self.cache_dir)
+            self.cache_dir, warm = None, False
+
+        if not warm:
+            # 358s on the NPU, ~13s on the iGPU, once. The tray is the only UI
+            # this app has, so say what it is doing before disappearing for
+            # six minutes.
+            log.info("no compiled blob cached for %s; first compile can take "
+                     "several minutes", self.device)
+            report(f"compiling for {self.device} - first run only, "
+                   f"this can take several minutes")
+
+        t0 = time.perf_counter()
+        props = {"CACHE_DIR": self.cache_dir} if self.cache_dir else {}
+        self._pipe = ov_genai.WhisperPipeline(path, self.device, **props)
+        log.info("openvino pipeline compiled in %.1fs (cache %s)",
+                 time.perf_counter() - t0, "warm" if warm else "cold")
+
+    def warmup(self):
+        self.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32),
+                        LANGUAGES[0], LANGUAGES[0])
+
+    def _generate(self, audio, language):
+        result = self._pipe.generate(audio, language=f"<|{language}|>",
+                                     task="transcribe")
+        return "".join(result.texts).strip()
+
+    def transcribe(self, audio, language, fallback):
+        if len(audio) < OPENVINO_MIN_SAMPLES:
+            return "", language or fallback, 0.0
+
+        if language is not None:
+            return self._generate(audio, language), language, 1.0
+
+        # AUTO. One decode gives both the text and the language it decided on,
+        # so the common case costs no more than a forced-language pass.
+        result = self._pipe.generate(audio)
+        detected = (result.language or "").strip("<|>")
+        if detected in LANGUAGES:
+            return "".join(result.texts).strip(), detected, 1.0
+
+        # Whisper's detector spans 99 languages and will reach for any of them
+        # on a short or noisy clip -- a 1.7s English sample came back as
+        # Japanese, transcribed to kanji. This tool pastes straight into the
+        # user's document, so anything outside LANGUAGES gets redone rather
+        # than trusted.
+        log.info("openvino detected %r, outside %s; redoing as %s",
+                 detected or "nothing", "/".join(LANGUAGES), fallback)
+        return self._generate(audio, fallback), fallback, 0.0
+
+
+# Aliases people actually reach for. "npu" and "igpu" name a device rather
+# than an engine, but they are what someone means when they say it, so map
+# them onto the right pair instead of erroring.
+BACKEND_ALIASES = {
+    "cuda": ("cuda", None),
+    "nvidia": ("cuda", None),
+    "gpu": ("cuda", None),
+    "faster-whisper": ("cuda", None),
+    "faster_whisper": ("cuda", None),
+    "openvino": ("openvino", None),
+    "ov": ("openvino", None),
+    "npu": ("openvino", "NPU"),
+    "igpu": ("openvino", "GPU"),
+    "intel-gpu": ("openvino", "GPU"),
+    "cpu": ("openvino", "CPU"),
+}
+
+
+def resolve_backend(name=None, ov_device=None):
+    """Normalise a backend name into (backend, openvino_device)."""
+    key = (name if name is not None else BACKEND).strip().lower()
+    if key not in BACKEND_ALIASES:
+        raise ValueError(
+            f"unknown backend {key!r}; expected one of "
+            f"{', '.join(sorted(BACKEND_ALIASES))}"
+        )
+    backend, implied_device = BACKEND_ALIASES[key]
+    device = implied_device or ov_device or OPENVINO_DEVICE
+    return backend, device
+
+
+def make_backend(name=None, ov_device=None):
+    backend, device = resolve_backend(name, ov_device)
+    if backend == "openvino":
+        return OpenVINOBackend(device=device)
+    return FasterWhisperBackend()
+
+
+# ---------------------------------------------------------------------------
 # Transcription
 # ---------------------------------------------------------------------------
 class Transcriber:
-    def __init__(self, model, lang_mode):
-        self.model = model
+    def __init__(self, backend, lang_mode):
+        self.backend = backend
         self.lang_mode = lang_mode
 
-    def pick_language(self, audio, duration):
+    def pick_language(self, duration):
+        """The language to force, or None to let the backend detect it.
+
+        Unlike the earlier version this does not look at the audio: detection
+        itself now lives in the backend, for the reason given at the top of
+        the backends section.
+        """
         forced = self.lang_mode.forced()
         if forced:
-            return forced, 1.0
-
+            return forced
         if duration < SHORT_CLIP_REUSE_SECONDS:
             # Too little audio to detect reliably; reuse the previous result
             # rather than coin-flip between English and Dutch.
-            return self.lang_mode.last_detected, 0.0
-
-        try:
-            _, _, all_probs = self.model.detect_language(audio=audio)
-            probs = {k: v for k, v in dict(all_probs).items() if k in LANGUAGES}
-            if not probs:
-                return self.lang_mode.last_detected, 0.0
-            best, best_p = max(probs.items(), key=lambda kv: kv[1])
-            self.lang_mode.last_detected = best
-            return best, best_p
-        except Exception:
-            log.exception("language detection failed")
-            return self.lang_mode.last_detected, 0.0
+            return self.lang_mode.last_detected
+        return None
 
     def run(self, audio, duration):
         # Silence gate before anything expensive. Guards against Whisper
-        # inventing text from near-silence, and skips a pointless GPU pass.
+        # inventing text from near-silence, and skips a pointless model pass.
         if len(audio):
             rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
             if rms < SILENCE_RMS_THRESHOLD:
@@ -691,12 +1003,27 @@ class Transcriber:
                          duration, rms)
                 return ""
 
-        lang, prob = self.pick_language(audio, duration)
+        requested = self.pick_language(duration)
         t0 = time.perf_counter()
-        segments, _ = self.model.transcribe(
-            audio, language=lang, beam_size=BEAM_SIZE, vad_filter=True
+        text, lang, prob = self.backend.transcribe(
+            audio, requested, self.lang_mode.last_detected
         )
-        text = "".join(seg.text for seg in segments).strip()
+        if lang in LANGUAGES:
+            self.lang_mode.last_detected = lang
+
+        # Second half of the silence defence. The RMS gate above only catches
+        # audio quieter than room noise; a fan or a hum sitting just over the
+        # threshold still reaches the model, and Whisper answers it with a
+        # lone "." or "...". On the CUDA path vad_filter=True drops those
+        # before they ever become segments, but the OpenVINO pipeline has no
+        # VAD (measured: a quiet 220Hz tone transcribes to "."), so the check
+        # lives here for both. If nothing in the result is a letter or a
+        # digit then nothing was said, and pasting punctuation into whatever
+        # window happens to be focused is worse than pasting nothing.
+        if text and not any(ch.isalnum() for ch in text):
+            log.info("discarding punctuation-only result %r", text)
+            text = ""
+
         log.info(
             "%.1fs audio -> %.2fs, lang=%s (p=%.2f), %d chars",
             duration, time.perf_counter() - t0, lang, prob, len(text),
@@ -869,19 +1196,15 @@ class App:
 
     # -- lifecycle ----------------------------------------------------------
     def load_model(self):
-        log.info(
-            "loading '%s' on %s (%s); cuda dll dirs=%s",
-            MODEL_SIZE, DEVICE, COMPUTE_TYPE, _CUDA_DLL_DIRS or "none",
-        )
+        backend = make_backend()
+        log.info("loading %s; cuda dll dirs=%s",
+                 backend.describe(), _CUDA_DLL_DIRS or "none")
         t0 = time.perf_counter()
-        model = WhisperModel(MODEL_SIZE, device=DEVICE, compute_type=COMPUTE_TYPE)
-        # Warm up so the first real utterance isn't slowed by lazy init. This
-        # is also where a missing cuBLAS shows up, at startup rather than
-        # halfway through the user's first sentence.
-        list(model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32),
-                              language=LANGUAGES[0])[0])
+        backend.load(progress=lambda msg: self.set_state("loading", msg))
+        # Warm up so the first real utterance isn't slowed by lazy init.
+        backend.warmup()
         log.info("model ready in %.1fs", time.perf_counter() - t0)
-        self.transcriber = Transcriber(model, self.lang_mode)
+        self.transcriber = Transcriber(backend, self.lang_mode)
 
     def _load_model_with_retry(self):
         """Load in the background, retrying transient logon-time failures.
@@ -889,6 +1212,11 @@ class App:
         At logon the GPU driver may still be enumerating, or a game may still
         hold VRAM. Dying silently here is the worst outcome for an app the
         user cannot see, so failures stay visible in the tray.
+
+        There is deliberately no fallback from one backend to the other. The
+        whole reason to select OpenVINO is that the NVIDIA card's VRAM must
+        stay free; quietly loading CUDA instead would take back the 2.2GB the
+        user was trying to reclaim, and they would have no way to tell.
         """
         for attempt in range(1, MODEL_LOAD_ATTEMPTS + 1):
             try:
@@ -943,8 +1271,11 @@ class App:
         # failure is then visible instead of killing the process before any UI.
         threading.Thread(target=self._load_model_with_retry, daemon=True).start()
 
+        backend, ov_device = resolve_backend()
         print(f"Starting. Hold {HOTKEY.upper()} to dictate, "
               f"tap {LANG_HOTKEY.upper()} to change language.")
+        print("Backend: " + (f"openvino on {ov_device}" if backend == "openvino"
+                             else f"faster-whisper on {DEVICE}"))
         print(f"Log: {self.log_path}")
 
         if TRAY_ICON:
@@ -968,20 +1299,10 @@ class App:
             self.quit()
 
 
-def selftest():
-    """Verify the environment without needing anyone to press a key.
-
-    Checks the things that historically fail silently: CUDA libraries, model
-    load, microphone open, clipboard round-trip, and en/nl detection.
-    """
+def _selftest_cuda():
+    """CUDA-specific checks: the DLL search path and CTranslate2's view of
+    the card. Both fail silently in normal operation."""
     ok = True
-
-    if not _acquire_single_instance():
-        print("NOTE: the dictation app is already running. Loading a second")
-        print("      copy of the model would use another ~2.2GB of VRAM.")
-        print("      Quit it from the tray first.\n")
-        return 2
-
     print(f"CUDA DLL dirs      : {len(_CUDA_DLL_DIRS)} registered")
     for d in _CUDA_DLL_DIRS:
         print(f"                     {d}")
@@ -999,6 +1320,86 @@ def selftest():
             print(f"  !! {COMPUTE_TYPE} unsupported here"); ok = False
     except Exception as e:
         print(f"  !! ctranslate2 unusable: {e}"); ok = False
+    return ok
+
+
+def _selftest_openvino(device):
+    """OpenVINO-specific checks: is the runtime there, is the device really
+    present, and is the compile cache warm? A cold cache is not a failure but
+    it is the difference between an 8-second and a 6-minute startup."""
+    ok = True
+    try:
+        import openvino
+
+        core = openvino.Core()
+        devices = core.available_devices
+        print(f"OpenVINO           : {openvino.__version__}")
+        print(f"Devices            : {devices}")
+
+        family = device.split(".")[0]
+        matches = [d for d in devices if d == device or d.split(".")[0] == family]
+        if not matches:
+            print(f"  !! requested device {device!r} is not present"); ok = False
+        else:
+            for d in matches:
+                try:
+                    print(f"                     {d}: "
+                          f"{core.get_property(d, 'FULL_DEVICE_NAME')}")
+                except Exception:
+                    print(f"                     {d}")
+    except ImportError:
+        print("  !! openvino is not installed "
+              "(pip install openvino-genai)"); ok = False
+    except Exception as e:
+        print(f"  !! openvino unusable: {e}"); ok = False
+
+    try:
+        import openvino_genai  # noqa: F401
+    except ImportError:
+        print("  !! openvino-genai is not installed "
+              "(pip install openvino-genai)"); ok = False
+
+    try:
+        os.makedirs(OPENVINO_CACHE_DIR, exist_ok=True)
+        blobs = os.listdir(OPENVINO_CACHE_DIR)
+        print(f"Compile cache      : {OPENVINO_CACHE_DIR}")
+        if blobs:
+            size = sum(os.path.getsize(os.path.join(OPENVINO_CACHE_DIR, b))
+                       for b in blobs) / 1e6
+            print(f"                     warm, {len(blobs)} files, {size:.0f} MB")
+        else:
+            print("                     EMPTY - the load below is a first")
+            print("                     compile: seconds on GPU, several")
+            print("                     minutes on NPU. It is cached after.")
+    except Exception as e:
+        print(f"  !! cache dir unusable, will recompile every start: {e}")
+    return ok
+
+
+def selftest():
+    """Verify the environment without needing anyone to press a key.
+
+    Checks the things that historically fail silently: the accelerator and its
+    libraries, model load, microphone open, clipboard round-trip, and that
+    near-silence transcribes to nothing.
+    """
+    ok = True
+
+    if not _acquire_single_instance():
+        print("NOTE: the dictation app is already running. Loading a second")
+        print("      copy of the model would use another ~2.2GB of VRAM.")
+        print("      Quit it from the tray first.\n")
+        return 2
+
+    backend, ov_device = resolve_backend()
+    if backend == "openvino":
+        print(f"Backend            : openvino on {ov_device}")
+        print(f"Model              : {OPENVINO_MODEL}")
+        ok = _selftest_openvino(ov_device) and ok
+    else:
+        print(f"Backend            : faster-whisper on {DEVICE} ({COMPUTE_TYPE})")
+        print(f"Model              : {MODEL_SIZE}")
+        ok = _selftest_cuda() and ok
 
     try:
         rec = Recorder()
@@ -1028,17 +1429,88 @@ def selftest():
         app = App()
         t0 = time.perf_counter()
         app.load_model()
-        print(f"Model '{MODEL_SIZE}'  : loaded in {time.perf_counter() - t0:.1f}s")
+        print(f"Model load         : {time.perf_counter() - t0:.1f}s "
+              f"({app.transcriber.backend.describe()})")
 
         tone = (np.sin(np.linspace(0, 220 * 2 * np.pi, SAMPLE_RATE * 2))
                 * 0.01).astype(np.float32)
         text = app.transcriber.run(tone, 2.0)
         print(f"Transcribe (silence): {text!r} (empty is correct)")
+        if text:
+            # The gate is a correctness feature, not an optimisation: this
+            # backend would otherwise paste an invented sentence into
+            # whatever window happens to be focused.
+            print("  !! silence produced text - the silence gate is not "
+                  "holding"); ok = False
     except Exception as e:
-        print(f"  !! model error: {e}"); ok = False
+        print(f"  !! model error: {type(e).__name__}: {e}"); ok = False
 
     print("\nSELFTEST:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
+
+
+def list_devices():
+    """Print what each backend can see, so `--backend npu` can be chosen with
+    evidence rather than hope."""
+    try:
+        import ctranslate2
+
+        n = ctranslate2.get_cuda_device_count()
+        print(f"cuda      : {n} device(s)"
+              + (f", compute types {sorted(ctranslate2.get_supported_compute_types('cuda'))}"
+                 if n else ""))
+    except Exception as e:
+        print(f"cuda      : unavailable ({type(e).__name__}: {e})")
+
+    try:
+        import openvino
+
+        core = openvino.Core()
+        print(f"openvino  : {openvino.__version__}")
+        for d in core.available_devices:
+            try:
+                name = core.get_property(d, "FULL_DEVICE_NAME")
+            except Exception:
+                name = "?"
+            try:
+                caps = core.get_property(d, "OPTIMIZATION_CAPABILITIES")
+            except Exception:
+                caps = []
+            print(f"            {d:8s} {name}  {list(caps)}")
+    except Exception as e:
+        print(f"openvino  : unavailable ({type(e).__name__}: {e})")
+    return 0
+
+
+def _parse_args(argv):
+    """Handle the two flags worth having on the command line.
+
+    Not argparse: this is a background app whose real interface is the tray,
+    and pulling in an option parser to read two strings would be the tail
+    wagging the dog.
+    """
+    global BACKEND, OPENVINO_DEVICE
+    args, seen = list(argv), {}
+    for flag in ("--backend", "--device"):
+        while flag in args:
+            i = args.index(flag)
+            if i + 1 >= len(args):
+                raise SystemExit(f"{flag} needs a value")
+            seen[flag] = args[i + 1]
+            del args[i:i + 2]
+
+    # An explicit --device beats the device implied by a shorthand backend
+    # name, so `--backend npu --device GPU` does what it plainly says rather
+    # than silently keeping NPU.
+    try:
+        backend, device = resolve_backend(seen.get("--backend"),
+                                          seen.get("--device"))
+    except ValueError as e:
+        # Fail here rather than three seconds into startup with a traceback.
+        raise SystemExit(str(e))
+    BACKEND = backend
+    OPENVINO_DEVICE = seen.get("--device", device)
+    return args
 
 
 def main():
@@ -1047,7 +1519,19 @@ def main():
     if path is None:
         log.warning("no writable log file; logging to memory only")
 
-    if "--selftest" in sys.argv:
+    # After logging, not before: pythonw.exe has no stderr, so a typo in
+    # WHISPER_DICTATE_BACKEND would otherwise kill the logon task leaving
+    # nothing behind to explain it.
+    try:
+        argv = _parse_args(sys.argv[1:])
+    except SystemExit as e:
+        log.error("bad backend configuration: %s", e)
+        raise
+
+    if "--list-devices" in argv:
+        return list_devices()
+
+    if "--selftest" in argv:
         return selftest()
 
     if not _acquire_single_instance():

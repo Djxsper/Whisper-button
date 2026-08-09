@@ -15,16 +15,32 @@
 .PARAMETER Uninstall
     Remove the task instead of creating it.
 
+.PARAMETER Backend
+    Which inference backend the task should run: cuda (NVIDIA GPU, the
+    default), npu / igpu / cpu (Intel, via OpenVINO), or openvino. Omit to let
+    dictate.py use whatever BACKEND says.
+
+    On the first NPU run OpenVINO compiles the model, which measured about six
+    minutes. Do that once by hand -- dictate.py --selftest -- before
+    registering the task, so it happens where you can watch it.
+
 .EXAMPLE
     # From an Administrator PowerShell, in the project folder:
     .\install_startup.ps1
+
+.EXAMPLE
+    # Run on the Intel iGPU instead, leaving the NVIDIA card's VRAM free.
+    .\install_startup.ps1 -Backend igpu
 
 .EXAMPLE
     .\install_startup.ps1 -Uninstall
 #>
 [CmdletBinding()]
 param(
-    [switch]$Uninstall
+    [switch]$Uninstall,
+
+    [ValidateSet('cuda', 'openvino', 'npu', 'igpu', 'cpu')]
+    [string]$Backend
 )
 
 $ErrorActionPreference = 'Stop'
@@ -69,10 +85,18 @@ if (-not (Test-Path $Script)) {
 
 Write-Host "Project : $ProjectDir"
 Write-Host "Python  : $Pythonw"
+Write-Host "Backend : $(if ($Backend) { $Backend } else { 'from dictate.py' })"
 
 # --- build the task ---------------------------------------------------------
+# Quote the script path -- $ProjectDir routinely contains a space, and an
+# unquoted argument would hand pythonw.exe a truncated filename.
+$taskArgs = "`"$Script`""
+if ($Backend) {
+    $taskArgs += " --backend $Backend"
+}
+
 $action = New-ScheduledTaskAction -Execute $Pythonw `
-    -Argument "`"$Script`"" -WorkingDirectory $ProjectDir
+    -Argument $taskArgs -WorkingDirectory $ProjectDir
 
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 
@@ -104,6 +128,15 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
 Write-Host ""
 Write-Host "Registered scheduled task '$TaskName'." -ForegroundColor Green
 Write-Host "It will start automatically at every logon."
+
+if ($Backend -in @('npu', 'igpu', 'cpu', 'openvino')) {
+    Write-Host ""
+    Write-Host "OpenVINO compiles the model for the device on first load -- about" -ForegroundColor Yellow
+    Write-Host "six minutes on the NPU, seconds on the iGPU. Run this once by hand" -ForegroundColor Yellow
+    Write-Host "so it happens where you can see it, not silently at logon:" -ForegroundColor Yellow
+    Write-Host "    .\.venv\Scripts\python dictate.py --backend $Backend --selftest"
+}
+
 Write-Host ""
 Write-Host "Start it now with:  Start-ScheduledTask -TaskName $TaskName"
 Write-Host "Log file:           $env:LOCALAPPDATA\WhisperDictate\dictate.log"
